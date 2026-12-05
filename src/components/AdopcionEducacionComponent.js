@@ -55,6 +55,14 @@ import * as ImagePicker from 'expo-image-picker';
 import * as ImageManipulator from 'expo-image-manipulator';
 import { MaterialCommunityIcons } from '@expo/vector-icons';
 import { LinearGradient } from 'expo-linear-gradient';
+import {
+  cargarDatosAdopcionSupabase,
+  publicarAnimalSupabase,
+  crearSolicitudSupabase,
+  resolverSolicitudSupabase,
+  registrarSeguimientoSupabase,
+  actualizarSeguimientoSupabase,
+} from '../services/adopcionService';
 
 // ============================================================================
 // 0. SISTEMA DE DISEÑO (tokens)
@@ -1805,6 +1813,15 @@ function progresoRuta() {
 }
 // @@LOGICA-FIN
 
+// Puente de sincronización con Supabase (fuera del bloque lógico aislado)
+const sesionNube = {
+  usuarioId: null,
+  correoUsuario: '',
+  municipioUsuario: '',
+  albergueId: null,
+  sincronizar: async () => {},
+};
+
 // ============================================================================
 // 5. COMPONENTES BASE DEL SISTEMA DE DISEÑO
 // ============================================================================
@@ -2869,7 +2886,7 @@ function FormularioPostulacion({ animal, nombreUsuario, rol, sucioRef, onCancela
     if (scrollRef.current) scrollRef.current.scrollTo({ y: Math.max(0, y - T.esp.lg), animated: true });
   };
 
-  const enviar = () => {
+  const enviar = async () => {
     if (enviandoRef.current) return;
     Keyboard.dismiss();
     setIntentado(true);
@@ -2886,14 +2903,21 @@ function FormularioPostulacion({ animal, nombreUsuario, rol, sucioRef, onCancela
     }
     enviandoRef.current = true;
     setEnviando(true);
-    const r = registrarPostulacion(rol, animal.id, datos, nombreUsuario);
+    const ep = estadoPostulacion(animal.id, rol, nombreUsuario, datos.nombre_completo);
+    if (!ep.puede) {
+      enviandoRef.current = false;
+      setEnviando(false);
+      setErrorGeneral(ep.motivo);
+      return;
+    }
+    const r = await crearSolicitudSupabase(animal.id, datos, sesionNube.usuarioId);
     if (!r.ok) {
       enviandoRef.current = false;
       setEnviando(false);
       setErrorGeneral(r.error);
-      if (r.errores) setErrores(r.errores);
       return;
     }
+    await sesionNube.sincronizar();
     if (sucioRef) sucioRef.current = false;
     onEnviada(r.solicitud);
   };
@@ -3120,10 +3144,15 @@ function TarjetaSolicitudPendiente({ solicitud, rol, onResuelta }) {
         {
           text: aprobar ? 'Aprobar' : 'Rechazar',
           style: aprobar ? 'default' : 'destructive',
-          onPress: () => {
-            const r = resolverSolicitud(rol, solicitud.id, decision, observaciones);
+          onPress: async () => {
+            const r = await resolverSolicitudSupabase(solicitud.id, decision, observaciones);
             if (!r.ok) { setError(r.error); return; }
-            onResuelta(decision, animal, r);
+            await sesionNube.sincronizar();
+            onResuelta(decision, animal, {
+              ok: true,
+              autoRechazadas: aprobar ? otras : 0,
+              quedan: aprobar ? 0 : otras,
+            });
           }
         }
       ]
@@ -3373,13 +3402,23 @@ function PantallaNuevoAnimal({ rol, onCerrar, onPublicado }) {
     }
   };
 
-  const publicar = () => {
+  const publicar = async () => {
     Keyboard.dismiss();
-    const r = agregarAnimal(rol, d);
-    if (!r.ok) {
-      setErrores(r.errores ? { ...r.errores, general: 'Revisa los campos marcados.' } : { general: r.error });
+    if (rol !== 'albergue') {
+      setErrores({ general: 'Solo un albergue puede publicar animales para adopción.' });
       return;
     }
+    const errs = validarAnimal(d);
+    if (Object.keys(errs).length > 0) {
+      setErrores({ ...errs, general: 'Revisa los campos marcados.' });
+      return;
+    }
+    const r = await publicarAnimalSupabase(d);
+    if (!r.ok) {
+      setErrores({ general: r.error });
+      return;
+    }
+    await sesionNube.sincronizar();
     sucio.current = false;
     onPublicado(r.animal);
   };
@@ -3770,13 +3809,17 @@ function TarjetaReporte({ reporte, rol, refrescar, tarde = false }) {
   const destacado = !esIncumplimiento && tipo && (tipo.id === 'urgencia' || tipo.id === 'medico');
   const nuevo = rol === 'albergue' && !reporte.leido_albergue;
 
-  const guardar = () => {
+  const guardar = async () => {
     Keyboard.dismiss();
-    const r = guardarObservacionAlbergue(rol, reporte.id, texto);
+    if (!(texto || '').trim()) { setError('Escribe una observación.'); return; }
+    const r = await actualizarSeguimientoSupabase(reporte.id, {
+      observacion_albergue: texto.trim(),
+      leido_albergue: true,
+    });
     if (!r.ok) { setError(r.error); return; }
+    await sesionNube.sincronizar();
     setEditando(false);
     setError('');
-    refrescar();
   };
 
   return (
@@ -3847,7 +3890,7 @@ function TarjetaReporte({ reporte, rol, refrescar, tarde = false }) {
           ) : (
             <View style={[styles.filaBotones, { marginTop: T.esp.sm }]}>
               {nuevo ? (
-                <Boton titulo="Marcar revisado" variante="texto" tamano="sm" icono="check" onPress={() => { marcarLeido(rol, reporte.id); refrescar(); }} />
+                <Boton titulo="Marcar revisado" variante="texto" tamano="sm" icono="check" onPress={async () => { await actualizarSeguimientoSupabase(reporte.id, { leido_albergue: true }); await sesionNube.sincronizar(); }} />
               ) : null}
               <Boton
                 titulo={reporte.observacion_albergue ? 'Editar observación' : 'Responder'}
@@ -3878,10 +3921,22 @@ function AccionIncumplimiento({ solicitud, h, rol, refrescar }) {
         { text: 'Cancelar', style: 'cancel' },
         {
           text: 'Marcar', style: 'destructive',
-          onPress: () => {
-            const r = marcarIncumplimiento(rol, solicitud.id, h.hito_control, texto);
+          onPress: async () => {
+            const r = await registrarSeguimientoSupabase({
+              solicitud_id: solicitud.id,
+              tipo_reporte: null,
+              hito_control: h.hito_control,
+              estado_animal: 'Sin reporte del adoptante dentro del plazo.',
+              foto_seguimiento_path: null,
+              estado_cumplimiento: CUMPLIMIENTO.ALERTA,
+              observacion_albergue: (texto || '').trim() || 'Incumplimiento de seguimiento registrado por el albergue.',
+              fecha_registro: new Date().toISOString(),
+              fecha_seguimiento: new Date().toISOString(),
+              autor: 'albergue',
+              leido_albergue: true,
+            });
             if (!r.ok) { setError(r.error); return; }
-            refrescar();
+            await sesionNube.sincronizar();
           }
         }
       ]
@@ -4049,7 +4104,7 @@ function FormularioReporte({ solicitud, nombreUsuario, sucioRef, onCancelar, onE
     }
   };
 
-  const enviar = () => {
+  const enviar = async () => {
     if (enviandoRef.current) return;
     Keyboard.dismiss();
     // Validación en línea (mismos criterios que registrarSeguimiento).
@@ -4076,6 +4131,15 @@ function FormularioReporte({ solicitud, nombreUsuario, sucioRef, onCancelar, onE
       AccessibilityInfo.announceForAccessibility(r.error);
       return;
     }
+    const resDb = await registrarSeguimientoSupabase(r.registro);
+    if (!resDb.ok) {
+      store.seguimientos = store.seguimientos.filter((s) => s.id !== r.registro.id);
+      enviandoRef.current = false;
+      setEnviando(false);
+      setErrores({ general: `No se pudo guardar en Supabase: ${resDb.error}` });
+      return;
+    }
+    await sesionNube.sincronizar();
     if (sucioRef) sucioRef.current = false;
     onEnviado(r);
   };
@@ -5356,15 +5420,48 @@ function ReproductorUnidad({ unidadId, onCerrar, refrescar, abrirUnidad, irAGale
 // ============================================================================
 // 10. COMPONENTE PRINCIPAL
 // ============================================================================
-export default function AdopcionEducacionComponent({ nombreUsuario, rolUsuario }) {
+export default function AdopcionEducacionComponent({
+  usuarioId,
+  nombreUsuario,
+  correoUsuario,
+  rolUsuario,
+  municipioUsuario,
+  albergueId,
+}) {
   const [, refrescar] = useReducer((x) => x + 1, 0);
   const [pestana, setPestana] = useState(store.ui.pestana);
   const [modal, setModal] = useState(null); // { tipo: 'animal' | 'seguimiento' | 'unidad', ... }
 
-  // Al montarse (p. ej. tras "Cerrar sesión" y volver a entrar) vuelve a leer el store del módulo.
+  const sincronizarNube = async () => {
+    if (!usuarioId) {
+      refrescar();
+      return;
+    }
+    try {
+      const datos = await cargarDatosAdopcionSupabase(usuarioId, nombreUsuario);
+      if (datos) {
+        store.albergues = datos.albergues;
+        store.animales = datos.animales;
+        store.solicitudes = datos.solicitudes;
+        store.seguimientos = datos.seguimientos;
+      }
+    } catch (err) {
+      console.warn('Error al sincronizar adopciones desde Supabase:', err?.message);
+    } finally {
+      refrescar();
+    }
+  };
+
+  sesionNube.usuarioId = usuarioId || null;
+  sesionNube.correoUsuario = correoUsuario || '';
+  sesionNube.municipioUsuario = municipioUsuario || '';
+  sesionNube.albergueId = albergueId || null;
+  sesionNube.sincronizar = sincronizarNube;
+
+  // Al montarse o cambiar de usuario autenticado, carga los registros persistidos en Supabase.
   useEffect(() => {
-    refrescar();
-  }, []);
+    sincronizarNube();
+  }, [usuarioId, rolUsuario]);
 
   const rol = rolUsuario === 'albergue' ? 'albergue' : 'ciudadano';
   const cambiarPestana = (p) => {
